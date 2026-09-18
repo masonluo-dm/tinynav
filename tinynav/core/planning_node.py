@@ -1,3 +1,6 @@
+import os
+import json
+from collections import deque
 import rclpy
 from rclpy.node import Node
 from sensor_msgs.msg import Image, CameraInfo, PointField
@@ -17,6 +20,24 @@ from codetiming import Timer
 import cv2
 from tinynav.core.math_utils import rotvec_to_matrix, quat_to_matrix, matrix_to_quat, msg2np
 from tinynav.core.robot_specs import ROBOT_CONFIG, ObstacleConfig
+
+# Dimensionless soft costs; collision filtering is independent of weights.
+def _env_override(name, default):
+    return float(os.environ.get(f"TINYNAV_{name}", default))
+
+
+_HEADING_FADE_DIST = 2.0
+W_OBS = _env_override("W_OBS", 8.0)
+W_DIST = _env_override("W_DIST", 2.0)
+W_HEADING = _env_override("W_HEADING", 0.4)
+W_VEL_SMOOTH = _env_override("W_VEL_SMOOTH", 0.08)
+W_OMEGA_SMOOTH = _env_override("W_OMEGA_SMOOTH", 0.08)
+W_PROGRESS = _env_override("W_PROGRESS", 1.0)
+W_LOOKAHEAD = _env_override("W_LOOKAHEAD", 2.0)
+W_GOAL_OMEGA = _env_override("W_GOAL_OMEGA", 0.15)
+GOAL_RADIUS = _env_override("GOAL_RADIUS", 0.3)
+GOAL_EXIT_RADIUS = _env_override("GOAL_EXIT_RADIUS", 0.35)
+STUCK_SMOOTHNESS_RELIEF = _env_override("STUCK_SMOOTHNESS_RELIEF", 0.2)
 
 # === Helper functions ===
 @njit(cache=True)
@@ -202,8 +223,12 @@ def generate_predefined_trajectory_vocabularies(
 @njit(cache=True)
 def score_trajectories_by_ESDF(trajectories, ESDF_map, origin, resolution, safety_radius=0.1,
                                 front_len=0.35, rear_len=0.35, half_w=0.15):
-    """Score trajectories by minimum ESDF clearance across the robot footprint (center + 4 corners)."""
-    scores = []
+    """Per-trajectory minimum ESDF clearance across the robot footprint (center + 4 corners),
+    split into a hard collision flag and a smooth [0,1] soft clearance cost. Collision is a hard
+    constraint -- callers must discard a colliding trajectory outright, not just down-weight it --
+    kept as its own return value so it can never be blended into the soft cost by accident."""
+    is_collision = []
+    clearance_cost = []
     occ_points = []
     ESDF_rows, ESDF_cols = ESDF_map.shape
 
@@ -253,28 +278,82 @@ def score_trajectories_by_ESDF(trajectories, ESDF_map, origin, resolution, safet
                         min_dist_for_traj = dist
                         closest_step_for_traj = i
 
-        if min_dist_for_traj < 1e-3:  # collision
-            scores.append(float('inf'))
-        elif min_dist_for_traj != float('inf'):
-            if min_dist_for_traj > safety_radius:
-                scores.append(0.0)
-            else:
-                max_steps = len(traj)
-                decay_factor = (max_steps - closest_step_for_traj) / max_steps
-                base_score = 1.0 / (min_dist_for_traj + 1e-3)
-                scores.append(decay_factor * base_score)
+        is_collision.append(min_dist_for_traj < 1e-3)
+
+        # never-measured (trajectory never entered the ESDF grid) is treated as fully clear
+        clearance = safety_radius if min_dist_for_traj == float('inf') else min_dist_for_traj
+        clip_ratio = clearance / safety_radius
+        if clip_ratio > 1.0:
+            clip_ratio = 1.0
+        elif clip_ratio < 0.0:
+            clip_ratio = 0.0
+        # smooth quadratic ramp: 0 (and flat) at the safety boundary, rising to 1 at the obstacle --
+        # no discontinuous jump/derivative at safety_radius the way a hard threshold would have
+        soft_cost = (1.0 - clip_ratio) ** 2
+
+        max_steps = len(traj)
+        if closest_step_for_traj >= 0:
+            # a close call that happens sooner (large closest_step-to-go) is weighted more than one
+            # only reached near the end of the 3s horizon, when the trajectory will already have
+            # been replanned
+            decay_factor = (max_steps - closest_step_for_traj) / max_steps
         else:
-            scores.append(0.0)
+            decay_factor = 1.0
+        clearance_cost.append(decay_factor * soft_cost)
         occ_points.append(closest_step_for_traj)
-    return scores, occ_points
+    return is_collision, clearance_cost, occ_points
+
+@njit(cache=True)
+def terminal_progress(trajectories, params, target, esdf, origin, resolution,
+                      front_len, rear_len, half_w):
+    """Safe straight continuation potential, not an executable extra path.
+
+    A turn toward a wall must not look better than alignment with a corridor.
+    Stop the probe at obstacles or the map boundary; never use scene geometry.
+    """
+    result = np.zeros(len(trajectories))
+    for i in range(len(trajectories)):
+        end = trajectories[i, -1]
+        qx, qy, qz, qw = end[3:7]
+        fx = 2 * (qx*qz + qw*qy)
+        fy = 2 * (qy*qz - qw*qx)
+        norm = max(np.hypot(fx, fy), 1e-9)
+        fx, fy = fx/norm, fy/norm
+        direction = -1.0 if params[i, 0] < 0 else 1.0
+        initial_dist = np.hypot(end[0]-target[0], end[1]-target[1])
+        best_dist = initial_dist
+        for step in range(1, 21):
+            x = end[0] + direction * fx * step * 0.075
+            y = end[1] + direction * fy * step * 0.075
+            safe = True
+            for forward, left in ((0.0, 0.0), (front_len, half_w), (front_len, -half_w),
+                                  (-rear_len, half_w), (-rear_len, -half_w)):
+                ix = int(np.floor((x + fx*forward - fy*left - origin[0]) / resolution))
+                iy = int(np.floor((y + fy*forward + fx*left - origin[1]) / resolution))
+                if ix < 0 or iy < 0 or ix >= esdf.shape[0] or iy >= esdf.shape[1]:
+                    safe = False
+                    break
+                if esdf[ix, iy] < 0.05:
+                    safe = False
+                    break
+            if not safe:
+                break
+            best_dist = min(best_dist, np.hypot(x-target[0], y-target[1]))
+        result[i] = (initial_dist - best_dist) / 1.5
+    return result
+
 
 def goal_heading_error(traj_end, target):
     """Absolute yaw error between a trajectory's end heading and the bearing to the target."""
     dx = target[0] - traj_end[0]
     dy = target[1] - traj_end[1]
-    yaw1 = R.from_quat(traj_end[3:7]).as_euler("xyz")[2] + np.pi / 2
+    if np.hypot(dx, dy) < 1e-9:
+        return 0.0
+    forward = R.from_quat(traj_end[3:7]).as_matrix()[:2, 2]
+    yaw1 = np.arctan2(forward[1], forward[0])
     yaw2 = np.arctan2(dy, dx)
     return abs(np.arctan2(np.sin(yaw2 - yaw1), np.cos(yaw2 - yaw1)))
+
 
 def roll_occupancy_grid(occupancy_grid, old_origin, new_origin, resolution):
     shift_m = new_origin - old_origin
@@ -299,10 +378,10 @@ def roll_occupancy_grid(occupancy_grid, old_origin, new_origin, resolution):
     return rolled, updated_origin
 
 
-def generate_trajectories(init_p, init_q):
+def generate_trajectories(init_p, init_q, max_linear_vel=None):
     trajectories, params = generate_trajectory_library_3d(
         init_p=init_p, init_q=init_q,
-        max_linear_vel=ROBOT_CONFIG.max_linear_vel,
+        max_linear_vel=ROBOT_CONFIG.max_linear_vel if max_linear_vel is None else max_linear_vel,
         max_angular_vel=ROBOT_CONFIG.max_angular_vel,
     )
     vocab_trajs, vocab_params = generate_predefined_trajectory_vocabularies(init_p=init_p, init_q=init_q)
@@ -319,7 +398,7 @@ class PlanningNode(Node):
             f"Robot: {ROBOT_CONFIG.name} ({ROBOT_CONFIG.shape} {ROBOT_CONFIG.length}x{ROBOT_CONFIG.width}m, "
             f"cam=({ROBOT_CONFIG.camera_x},{ROBOT_CONFIG.camera_y}), "
             f"ctrl=({ROBOT_CONFIG.control_x},{ROBOT_CONFIG.control_y}), "
-            f"safety_r={ROBOT_CONFIG.safety_radius}m, "
+            f"safety_r={ROBOT_CONFIG.safety_radius}m, " 
             f"z_band=[{ROBOT_CONFIG.obstacle.robot_z_bottom}, {ROBOT_CONFIG.obstacle.robot_z_top}]m)"
         )
         self.bridge = CvBridge()
@@ -342,10 +421,11 @@ class PlanningNode(Node):
         self.origin = np.array(self.grid_shape) * self.resolution / -2.
         self.step = 10
         self.occupancy_grid = np.zeros(self.grid_shape)
+        self.map_frames = 0
         self.K = None
         self.baseline = None
         self.last_T = None
-        self.last_param = (0.0, 0.0) # acc and gyro
+        self.last_param = (0.0, 0.0)  # linear and angular velocity
         self.obstacle_config = ROBOT_CONFIG.obstacle
         self.stamp = None
         self.current_pose = None  # Store the latest pose from odometry
@@ -360,6 +440,15 @@ class PlanningNode(Node):
         self.reverse_exit_threshold = 0.45
         self.reverse_engaged = False
 
+        # Measure control-center displacement over a bounded recovery window.
+        self.motion_history = deque()
+        self.recovery_until = 0.0
+        self.recovery_turn = 0.0
+        self.arrived = False
+        self.debug_level = int(os.environ.get("TINYNAV_PLANNING_DEBUG", "0"))
+        self.last_debug_stamp = -float("inf")
+        self.last_debug_state = None
+
         self.create_subscription(Odometry, '/control/target_pose', self.target_pose_callback, 10)
         self.target_pose = None
 
@@ -369,7 +458,15 @@ class PlanningNode(Node):
         self.target_pose = None
 
     def target_pose_callback(self, msg):
-        self.target_pose = np.array([msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z])
+        target = np.array([msg.pose.pose.position.x, msg.pose.pose.position.y, msg.pose.pose.position.z])
+        if self.target_pose is None or not np.allclose(target[:2], self.target_pose[:2], atol=1e-4, rtol=0):
+            self.arrived = False
+            self.motion_history.clear()
+            self.recovery_until = 0.0
+            self.recovery_turn = 0.0
+            self.reverse_engaged = False
+            self.last_param = (0.0, 0.0)
+        self.target_pose = target
 
     def info_callback(self, msg):
         if self.K is None:
@@ -516,13 +613,12 @@ class PlanningNode(Node):
         self.occupancy_cloud_esdf_pub.publish(pc2.create_cloud(header, fields, points))
 
     def update_velocity_estimate(self, T, stamp):
-        if self.last_T is None:
-            self.last_T = T.copy()
+        if self.last_T is None or stamp <= self.last_stamp:
             self.smoothed_velocity = 0.0
-            self.last_stamp = 0
-            self.smoothed_velocity = 0.0
-        velocity_estimated = np.linalg.norm(T[:3, 3] - self.last_T[:3, 3]) / (stamp - self.last_stamp)
-        self.smoothed_velocity = 0.9 * self.smoothed_velocity + 0.1 * velocity_estimated
+            return
+        displacement = self.camera_to_robot_center(T)[:2] - self.camera_to_robot_center(self.last_T)[:2]
+        velocity = np.linalg.norm(displacement) / (stamp - self.last_stamp)
+        self.smoothed_velocity = 0.9 * self.smoothed_velocity + 0.1 * velocity
 
     def update_occupancy_grid(self, depth, T, fx, fy, cx, cy):
         center = self.origin + np.array(self.grid_shape) * self.resolution / 2
@@ -537,31 +633,59 @@ class PlanningNode(Node):
         self.occupancy_grid += new_occ
         self.occupancy_grid = np.clip(self.occupancy_grid, -0.2, 0.2)
 
-    def trajectory_cost(self, traj, param, score, target_pose, should_reverse):
-        # predefined backward trajectory penalty
-        is_backward_traj = param[0] < 0.0
-        reverse_gate_penalty = 0.0
-        if should_reverse and not is_backward_traj:
-                reverse_gate_penalty = 1e9
-        elif not should_reverse and is_backward_traj:
-                reverse_gate_penalty = 1e9
+    def trajectory_terms(self, traj, param, clearance_cost, target_pose, d0_bar,
+                         obs_gain=1.0, smoothness_relief=1.0):
+        target = traj[-1, :3] if target_pose is None else target_pose
+        dist = np.linalg.norm(traj[-1, :2] - target[:2])
+        d0 = d0_bar
+        horizon_distance = ROBOT_CONFIG.max_linear_vel * len(traj) * 0.1
+        scale = max(horizon_distance, 0.1)
+        gate = np.clip((dist - GOAL_RADIUS) / (_HEADING_FADE_DIST - GOAL_RADIUS), 0.0, 1.0)
+        heading = goal_heading_error(traj[-1], target)
+        if param[0] < 0:
+            heading = np.pi - heading
+        active = float(d0 > GOAL_RADIUS)
+        return {
+            "obstacle": W_OBS * clearance_cost,
+            "distance": W_DIST * max(0.0, dist - GOAL_RADIUS) / scale,
+            "heading": W_HEADING * heading / np.pi * gate,
+            "progress": -W_PROGRESS * (d0 - dist) / scale * active,
+            "velocity_smooth": smoothness_relief * W_VEL_SMOOTH * abs(self.last_param[0] - param[0]) / ROBOT_CONFIG.max_linear_vel,
+            "omega_smooth": smoothness_relief * W_OMEGA_SMOOTH * abs(self.last_param[1] - param[1]) / (2.0 * ROBOT_CONFIG.max_angular_vel),
+            "goal_omega": W_GOAL_OMEGA * (1.0 - gate) * abs(param[1]) / ROBOT_CONFIG.max_angular_vel,
+        }
 
-        # regular trajectory penalty
-        traj_end = np.array(traj[-1,:3])
-        target_end = target_pose if target_pose is not None else traj_end
-        dist = np.linalg.norm(traj_end - target_end)
-        # heading error weighted like distance (1 rad ~ 1 m) far from the goal, faded out
-        # linearly inside 2 m so bearing noise cannot dominate the distance term on arrival
-        heading = goal_heading_error(traj[-1], target_end) * min(1.0, dist / 2.0)
+    def trajectory_cost(self, traj, param, is_collision, clearance_cost, target_pose, should_reverse, d0_bar,
+                         obs_gain=1.0, smoothness_relief=1.0):
+        if is_collision or (param[0] < 0 and not should_reverse):
+            return float("inf")
+        return sum(self.trajectory_terms(traj, param, clearance_cost, target_pose,
+                                        d0_bar, obs_gain, smoothness_relief).values())
 
-        return (
-            score * 2000
-            + 1000 * dist
-            + 100 * heading
-            + 10 * abs(self.last_param[0] - param[0])
-            + 10 * abs(self.last_param[1] - param[1])
-            + reverse_gate_penalty
-        )
+    def update_arrival(self, distance):
+        self.arrived = distance <= (GOAL_EXIT_RADIUS if self.arrived else GOAL_RADIUS)
+        return self.arrived
+
+    def update_recovery(self, position, stamp):
+        if self.motion_history and stamp <= self.motion_history[-1][0]:
+            self.motion_history.clear()
+            self.recovery_until = 0.0
+        if self.recovery_until and stamp >= self.recovery_until:
+            self.recovery_until = 0.0
+            self.recovery_turn = 0.0
+            self.motion_history.clear()
+        self.motion_history.append((stamp, position[:2].copy()))
+        while len(self.motion_history) > 1 and self.motion_history[1][0] <= stamp - 2.0:
+            self.motion_history.popleft()
+        displacement = float(np.linalg.norm(position[:2] - self.motion_history[0][1]))
+        if not self.recovery_until and stamp - self.motion_history[0][0] >= 2.0 and displacement < 0.1:
+            self.recovery_until = stamp + 2.0
+        return stamp < self.recovery_until, displacement
+
+    def publish_stop(self, position, quaternion, header):
+        trajectory = np.tile(np.r_[position, quaternion], (31, 1))
+        self.last_param = (0.0, 0.0)
+        self.publish_selected_path(trajectory[None, :, :], [0], header)
 
     def publish_selected_path(self, trajectories, top_indices, header):
         path = Path()
@@ -597,6 +721,7 @@ class PlanningNode(Node):
 
         with Timer(name='raycasting', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
             self.update_occupancy_grid(depth, T, fx, fy, cx, cy)
+            self.map_frames += 1
 
             self.publish_3d_occupancy_cloud(self.occupancy_grid, self.resolution, self.origin)
 
@@ -617,13 +742,15 @@ class PlanningNode(Node):
         with Timer(name='traj gen', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
             init_p = self.camera_to_robot_center(T)
             init_q = np.array([odom_msg.pose.pose.orientation.x, odom_msg.pose.pose.orientation.y, odom_msg.pose.pose.orientation.z, odom_msg.pose.pose.orientation.w])
-            trajectories, params = generate_trajectories(init_p, init_q)
+            goal_distance = np.linalg.norm(init_p[:2] - self.target_pose[:2]) if self.target_pose is not None else float("inf")
+            speed_limit = min(ROBOT_CONFIG.max_linear_vel, max(0.1, goal_distance / 3.1))
+            trajectories, params = generate_trajectories(init_p, init_q, speed_limit)
             self.last_T = T
             self.last_stamp = stamp
 
         with Timer(name='traj score', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
             front_len, rear_len, half_w = ROBOT_CONFIG.footprint_from_control()
-            scores, occ_points = score_trajectories_by_ESDF(trajectories, ESDF_map, self.origin, self.resolution, ROBOT_CONFIG.safety_radius, front_len, rear_len, half_w)
+            is_collision, clearance_cost, occ_points = score_trajectories_by_ESDF(trajectories, ESDF_map, self.origin, self.resolution, ROBOT_CONFIG.safety_radius, front_len, rear_len, half_w)
 
         with Timer(name='pub', text="[{name}] Elapsed time: {milliseconds:.0f} ms"):
             front_clearance = self._front_obstacle_dist(T, obstacle_mask)
@@ -631,18 +758,59 @@ class PlanningNode(Node):
             should_reverse = front_clearance <= threshold
             self.reverse_engaged = should_reverse
 
-            top_k = 1
-            top_indices = np.argsort(np.array([self.trajectory_cost(trajectories[i], params[i], scores[i], self.target_pose, should_reverse) for i in range(len(trajectories))]), kind='stable')[:top_k]
-            self.last_param = params[top_indices[0]]
-
-            if self.target_pose is None:
+            if self.target_pose is None or self.map_frames < 3:
+                self.publish_stop(init_p, init_q, depth_msg.header)
                 return
+            d0 = float(np.linalg.norm(init_p[:2] - self.target_pose[:2]))
+            arrived = self.update_arrival(d0)
+            recovery, displacement = self.update_recovery(init_p, stamp) if not arrived else (False, 0.0)
+            if arrived:
+                self.motion_history.clear()
+                self.recovery_until = 0.0
+                self.recovery_turn = 0.0
+            # Reverse remains a recovery maneuver; rotation is always eligible when safe.
+            allow_reverse = should_reverse or recovery
+            valid = np.flatnonzero(~np.asarray(is_collision, dtype=bool))
+            valid = valid[(params[valid, 0] >= 0) | allow_reverse]
+            if recovery and self.recovery_turn:
+                valid = valid[(params[valid, 1] * self.recovery_turn >= 0)]
+            if recovery:
+                moving = valid[np.abs(params[valid, 0]) > 1e-6]
+                if len(moving):
+                    valid = moving
+                else:
+                    turning = valid[np.abs(params[valid, 1]) > 1e-6]
+                    if len(turning):
+                        valid = turning
+            relief = STUCK_SMOOTHNESS_RELIEF if recovery else 1.0
+            terms = [self.trajectory_terms(trajectories[i], params[i], clearance_cost[i],
+                                          self.target_pose, d0, smoothness_relief=relief) for i in valid]
+            lookahead = terminal_progress(trajectories, params, self.target_pose, ESDF_map,
+                                          self.origin, self.resolution, front_len, rear_len, half_w)
+            horizon_distance = max(ROBOT_CONFIG.max_linear_vel * trajectories.shape[1] * 0.1, 0.1)
+            for j, i in enumerate(valid):
+                future_progress = d0 - np.linalg.norm(trajectories[i, -1, :2] - self.target_pose[:2]) + 1.5 * lookahead[i]
+                terms[j]["lookahead"] = -W_LOOKAHEAD * future_progress / horizon_distance * min(1.0, max(0.0, d0 - GOAL_RADIUS))
+            costs = np.array([sum(t.values()) for t in terms])
+            order = np.argsort(costs, kind="stable")
+            state = "arrived" if arrived else ("blocked" if not len(valid) else ("recovery" if recovery else "tracking"))
+            if arrived or not len(valid):
+                self.publish_stop(init_p, init_q, depth_msg.header)
+            else:
+                selected = valid[order[0]]
+                self.last_param = params[selected]
+                if recovery and self.recovery_turn == 0:
+                    self.recovery_turn = float(np.sign(self.last_param[1]))
+                self.publish_selected_path(trajectories, [selected], depth_msg.header)
+            if self.debug_level and (state != self.last_debug_state or stamp - self.last_debug_stamp >= 1.0):
+                count = 5 if self.debug_level > 1 else 1
+                candidates = [{"param": params[valid[j]].tolist(), "cost": float(costs[j]), "terms": terms[j]} for j in order[:count]]
+                self.get_logger().info("planning_debug " + json.dumps({"stamp": stamp, "state": state,
+                    "distance": d0, "displacement_2s": displacement, "velocity": self.smoothed_velocity,
+                    "valid": len(valid), "front_clearance": float(front_clearance), "reverse": bool(should_reverse),
+                    "selected": list(map(float, self.last_param)), "candidates": candidates}))
+                self.last_debug_stamp, self.last_debug_state = stamp, state
 
-            if all(s == float('inf') for s in scores):
-                self.get_logger().info('All trajectories in collision, stopping path.')
-                return
-
-            self.publish_selected_path(trajectories, top_indices, depth_msg.header)
 
 def main(args=None):
     rclpy.init(args=args)

@@ -10,8 +10,11 @@ from planning_node import (
     run_raycasting_loopy,
     generate_trajectory_library_3d,
     goal_heading_error,
+    score_trajectories_by_ESDF,
+    PlanningNode,
 )
 from tinynav.core.math_utils import matrix_to_quat
+from tinynav.core.robot_specs import ROBOT_CONFIG
 from tinynav.tinynav_cpp_bind import run_raycasting_cpp
 
 @njit
@@ -153,34 +156,43 @@ _FACING_X = np.array([[0.0, 0.0, 1.0],
                       [-1.0, 0.0, 0.0],
                       [0.0, -1.0, 0.0]])
 
-# mirrors the regular-trajectory term of PlanningNode.cost_function (planning_node.py); keep
-# the weights and heading fade distance (2.0) in sync by hand
-_ESDF_WEIGHT = 2000.0
-_DIST_WEIGHT = 1000.0
-_HEADING_WEIGHT = 100.0
-_HEADING_FADE_DIST = 2.0
 
-def _trajectory_cost(traj, param, score, target_end, last_param, heading_weight=_HEADING_WEIGHT):
-    dist = np.linalg.norm(np.asarray(traj[-1, :3]) - target_end)
-    heading = goal_heading_error(traj[-1], target_end) * min(1.0, dist / _HEADING_FADE_DIST)
-    return (
-        score * _ESDF_WEIGHT
-        + _DIST_WEIGHT * dist
-        + heading_weight * heading
-        + 10 * abs(last_param[0] - param[0])
-        + 10 * abs(last_param[1] - param[1])
+class _CostStub:
+    """Minimal stand-in for PlanningNode carrying only what trajectory_cost reads off self,
+    so tests can call the real cost formula without constructing a full rclpy Node."""
+    trajectory_terms = PlanningNode.trajectory_terms
+
+    def __init__(self, last_param=(0.0, 0.0)):
+        self.last_param = last_param
+
+
+def _default_d0_bar(target, start=np.zeros(3)):
+    """Current control-center distance in the planning plane."""
+    return np.linalg.norm(np.asarray(start)[:2] - np.asarray(target)[:2])
+
+
+def _cost(traj, param, clearance_cost, target_end, is_collision=False, should_reverse=False,
+          last_param=(0.0, 0.0), d0_bar=None, obs_gain=1.0, smoothness_relief=1.0):
+    """Call the real PlanningNode.trajectory_cost (the single source of truth for the cost
+    formula) via a lightweight stub, instead of keeping a hand-duplicated mirror in sync."""
+    if d0_bar is None:
+        d0_bar = _default_d0_bar(target_end)
+    return PlanningNode.trajectory_cost(
+        _CostStub(last_param=last_param), traj, param, is_collision, clearance_cost, target_end,
+        should_reverse, d0_bar, obs_gain, smoothness_relief
     )
 
-def _pick(target, heading_weight=_HEADING_WEIGHT):
+
+def _pick(target, last_param=(0.0, 0.0)):
     """Lowest-cost (vx, omega) from the planner's own cost terms, with a clear ESDF
-    (score=0), no reverse gating and a standing start."""
+    (clearance_cost=0, no collision), no reverse gating and a standing start."""
     trajectories, params = generate_trajectory_library_3d(init_p=np.zeros(3), init_q=matrix_to_quat(_FACING_X))
-    last_param = np.zeros(2)
     costs = [
-        _trajectory_cost(trajectories[i], params[i], 0.0, target, last_param, heading_weight=heading_weight)
+        _cost(trajectories[i], params[i], 0.0, target, last_param=last_param)
         for i in range(len(trajectories))
     ]
     return params[np.argsort(costs, kind='stable')[0]]
+
 
 def test_goal_heading_error():
     end = np.zeros(7)
@@ -195,61 +207,235 @@ def test_goal_heading_error():
         got = goal_heading_error(end, np.array(target))
         assert abs(got - expected) < 1e-6, f"target {target}: {got} != {expected}"
 
-def test_goal_behind_curves_toward_target():
-    # forward-only samples can't reverse, but a tight max-rate turn still shaves a little
-    # off the final distance to a target directly behind; at _DIST_WEIGHT=1000 that small
-    # gain outweighs the smoothness cost of moving, so the pick curves instead of standing
-    # still or rotating in place
-    behind = np.array([-5.0, 0.0, 0.0])
-    vx0, omega0 = _pick(behind, heading_weight=0.0)
-    assert vx0 > 0.0 and abs(omega0) > 1e-6, f"target behind (no heading term) yields vx={vx0}, omega={omega0}"
 
-    vx, omega = _pick(behind)
-    assert vx > 0.0 and abs(omega) > 1e-6, f"target behind still yields vx={vx}, omega={omega}"
+def test_collision_is_a_hard_constraint():
+    """A colliding trajectory's cost must dominate every other trajectory's cost regardless of
+    how good its other terms are, and regardless of how good the colliding trajectory's own
+    clearance_cost/dist/heading happen to be -- collision is a hard reject, not just a heavily
+    weighted soft term."""
+    trajectories, params = generate_trajectory_library_3d(init_p=np.zeros(3), init_q=matrix_to_quat(_FACING_X))
+    target = np.array([5.0, 0.0, 0.0])
+    traj, param = trajectories[0], params[0]
+
+    # worst-case non-colliding cost (max clearance_cost, max dist/heading/smoothness terms) vs.
+    # best-case colliding cost (zero clearance_cost, perfect goal alignment, zero smoothness)
+    worst_clear = _cost(traj, param, 1.0, target, is_collision=False, last_param=(-1.0, -1.0))
+    best_collision = _cost(traj, param, 0.0, target, is_collision=True, last_param=tuple(param))
+    assert np.isinf(best_collision) and np.isfinite(worst_clear)
+    clear_turn = _cost(traj, (0.0, 0.5), 1.0, target, should_reverse=True)
+    unsafe_reverse = _cost(traj, (-0.3, 0.0), 0.0, target, is_collision=True, should_reverse=True)
+    assert np.isfinite(clear_turn) and np.isinf(unsafe_reverse)
+
+
+def test_clearance_cost_is_bounded_and_smooth():
+    """score_trajectories_by_ESDF's soft clearance_cost must stay within [0, 1], hit exactly 0 at
+    or beyond safety_radius (no discontinuous jump), and increase smoothly as clearance shrinks,
+    while is_collision only trips at the 1e-3 hard floor -- independent of clearance_cost."""
+    resolution = 1.0
+    safety_radius = 0.2
+    origin = np.array([0.0, 0.0])
+    # cell i holds a known ESDF value distances[i]; querying the center of cell i maps back to
+    # exactly that cell (no floating-point/quantization ambiguity to worry about)
+    distances = [0.002, 0.05, 0.1, safety_radius / 2, safety_radius, safety_radius * 2]
+    grid = np.array(distances, dtype=np.float32).reshape(-1, 1)
+
+    init_q = matrix_to_quat(_FACING_X)
+    trajectories = []
+    for i in range(len(distances)):
+        traj = np.zeros((1, 7))
+        traj[0, 0] = (i + 0.5) * resolution  # cell-center x -> maps back to cell i exactly
+        traj[0, 3:] = init_q
+        trajectories.append(traj)
+    trajectories = np.asarray(trajectories)
+
+    is_collision, clearance_cost, _ = score_trajectories_by_ESDF(
+        trajectories, grid, origin, resolution, safety_radius, front_len=0.0, rear_len=0.0, half_w=0.0
+    )
+
+    clearance_cost = np.asarray(clearance_cost)
+    assert np.all(clearance_cost >= 0.0) and np.all(clearance_cost <= 1.0), clearance_cost
+    assert clearance_cost[-1] == 0.0 and clearance_cost[-2] == 0.0, "must be exactly 0 at/beyond safety_radius"
+    assert np.all(np.diff(clearance_cost) <= 0.0), f"clearance_cost must shrink as distance grows: {clearance_cost}"
+    assert not any(is_collision), "none of these distances are within the 1e-3 hard collision floor"
+
+
+def test_progress_rewards_displacement_not_speed_label():
+    node = _CostStub()
+    target = np.array([4.0, 0.0, 0.0])
+    traj = np.tile(np.r_[np.zeros(3), matrix_to_quat(_FACING_X)], (31, 1))
+    stationary = node.trajectory_terms(traj, (0.0, 0.0), 0.0, target, 4.0)
+    mislabeled = node.trajectory_terms(traj, (1.0, 0.0), 0.0, target, 4.0)
+    assert stationary["progress"] == mislabeled["progress"] == 0.0
+    traj[-1, 0] = 1.0
+    assert node.trajectory_terms(traj, (0.3, 0.0), 0.0, target, 4.0)["progress"] < 0
+    traj[-1, 0] = -1.0
+    assert node.trajectory_terms(traj, (0.3, 0.0), 0.0, target, 4.0)["progress"] > 0
+
+
+def test_goal_omega_penalizes_persistent_rotation():
+    node = _CostStub(last_param=(0.0, 0.5))
+    traj = np.tile(np.r_[np.zeros(3), matrix_to_quat(_FACING_X)], (31, 1))
+    target = np.array([0.6, 0.0, 0.0])
+    turn = node.trajectory_terms(traj, (0.0, 0.5), 0.0, target, 0.6)
+    stop = node.trajectory_terms(traj, (0.0, 0.0), 0.0, target, 0.6)
+    assert turn["goal_omega"] > stop["goal_omega"]
+    assert sum(stop.values()) < sum(turn.values())
+
+
+def test_arrival_hysteresis_and_target_reset():
+    from collections import deque
+    from nav_msgs.msg import Odometry
+    node = _CostStub()
+    node.arrived = False
+    node.target_pose = np.array([1.0, 0.0, 0.0])
+    node.motion_history = deque()
+    assert not PlanningNode.update_arrival(node, 0.6)
+    assert PlanningNode.update_arrival(node, 0.29)
+    assert PlanningNode.update_arrival(node, 0.35)
+    msg = Odometry()
+    msg.pose.pose.position.x = 1.0
+    PlanningNode.target_pose_callback(node, msg)
+    assert node.arrived
+    assert not PlanningNode.update_arrival(node, 0.66)
+    node.arrived = True
+    msg.pose.pose.position.x = 2.0
+    PlanningNode.target_pose_callback(node, msg)
+    assert not node.arrived and node.last_param == (0.0, 0.0)
+
+
+def test_recovery_uses_displacement_and_expires():
+    from collections import deque
+    node = _CostStub()
+    node.motion_history = deque()
+    node.recovery_until = 0.0
+    node.recovery_turn = 0.0
+    p = np.zeros(3)
+    assert not PlanningNode.update_recovery(node, p, 0.0)[0]
+    assert not PlanningNode.update_recovery(node, p, 1.0)[0]
+    assert PlanningNode.update_recovery(node, p, 2.0)[0]
+    assert PlanningNode.update_recovery(node, p, 3.9)[0]
+    assert not PlanningNode.update_recovery(node, p, 4.0)[0]
+    assert not PlanningNode.update_recovery(node, np.array([0.2, 0, 0]), 6.0)[0]
+
+
+def test_stop_path_produces_zero_command():
+    from types import SimpleNamespace
+    from std_msgs.msg import Header
+    from tinynav.platforms.simulator_control import SimulatorControlNode
+    published = []
+    node = _CostStub()
+    node.path_pub = SimpleNamespace(publish=published.append)
+    node.publish_selected_path = lambda *args: PlanningNode.publish_selected_path(node, *args)
+    PlanningNode.publish_stop(node, np.array([1.0, 2.0, 0.0]), matrix_to_quat(_FACING_X), Header())
+    assert len(published[0].poses) >= 2
+    commands = []
+    controller = SimpleNamespace(last_path=None, cmd_pub=SimpleNamespace(publish=commands.append),
+        T_robot_to_camera=np.array([[0,-1,0,0],[0,0,-1,0],[1,0,0,0],[0,0,0,1]]),
+        planner_dt=0.1, path_pose_stride=10, lookahead_steps=1,
+        max_forward_speed=1.0, max_angular_speed=0.75)
+    SimulatorControlNode.path_callback(controller, published[0])
+    assert abs(commands[0].linear.x) < 1e-9 and abs(commands[0].angular.z) < 1e-9
+
 
 def test_goal_ahead_still_drives_straight():
     vx, omega = _pick(np.array([5.0, 0.0, 0.0]))
-    assert vx > 0.0 and abs(omega) < 1e-6, f"target ahead yields vx={vx}, omega={omega}"
+    assert vx > 0 and abs(omega) < 1e-6
 
-def test_goal_abeam_turns_while_driving():
-    for side in (5.0, -5.0):
-        vx, omega = _pick(np.array([0.0, side, 0.0]))
-        assert vx > 0.0 and abs(omega) > 1e-6, f"target abeam yields vx={vx}, omega={omega}"
 
-def test_heading_fades_within_arrival_radius():
-    # inside HEADING_FADE_DIST the heading term is scaled down, so it cannot outbid distance:
-    # the pick must still be the trajectory that lands closest to the goal
-    trajectories, params = generate_trajectory_library_3d(init_p=np.zeros(3), init_q=matrix_to_quat(_FACING_X))
-    close = np.array([0.4, 0.3, 0.0])
-    assert np.linalg.norm(close) < _HEADING_FADE_DIST
+def test_terminal_progress_prefers_corridor_over_wall():
+    from planning_node import terminal_progress
+    from scipy.ndimage import distance_transform_edt
+    from scipy.spatial.transform import Rotation
+    origin = np.array([-2.0, -2.0, 0.0])
+    occupied = np.zeros((80, 80), dtype=bool)
+    occupied[:, 50] = True  # wall at y=0.5
+    esdf = distance_transform_edt(~occupied).astype(np.float32) * 0.05
+    qx = matrix_to_quat(_FACING_X)
+    qy = (Rotation.from_euler("z", np.pi/2) * Rotation.from_quat(qx)).as_quat()
+    trajectories = np.array([np.tile(np.r_[np.zeros(3), q], (31, 1)) for q in (qx, qy)])
+    params = np.zeros((2, 2))
+    potential = terminal_progress(trajectories, params, np.array([4., 4., 0.]), esdf, origin, 0.05, 0.2, 0.2, 0.15)
+    assert potential[0] > potential[1] + 0.2
+    trajectories[:, :, 0] = 20.0
+    assert np.all(terminal_progress(trajectories, params, np.array([24., 4., 0.]), esdf, origin, 0.05, 0.2, 0.2, 0.15) == 0)
 
-    dists = [np.linalg.norm(trajectories[i][-1, :3] - close) for i in range(len(trajectories))]
-    nearest = int(np.argmin(dists))
-    picked = _pick(close)
-    assert tuple(picked) == tuple(params[nearest]), f"close goal picked {picked}, not nearest {params[nearest]}"
 
-def test_heading_fade_is_monotonic_in_distance():
-    # same bearing error, different range: the heading penalty grows with distance and saturates
-    end = np.zeros(7)
-    end[3:] = matrix_to_quat(_FACING_X)
-    traj = end[None, :]
-    last_param = np.zeros(2)
-    param = np.zeros(2)
+def test_callback_stops_on_collision_and_moves_during_recovery():
+    from collections import deque
+    from functools import partial
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from nav_msgs.msg import Odometry
+    from sensor_msgs.msg import Image
+    from tinynav.core.robot_specs import ObstacleConfig
+    import planning_node as module
 
-    def heading_term(range_m):
-        target = np.array([0.0, range_m, 0.0])  # 90 deg off the nose at every range
-        return _trajectory_cost(traj, param, 0.0, target, last_param) - _DIST_WEIGHT * range_m
+    published = []
+    node = SimpleNamespace(K=np.eye(3), last_T=None, smoothed_velocity=0.0,
+        origin=np.array([-2.5, -2.5, -0.25]), resolution=0.05, grid_shape=(100, 100, 10),
+        occupancy_grid=np.zeros((100, 100, 10)), obstacle_config=ObstacleConfig(),
+        bridge=SimpleNamespace(imgmsg_to_cv2=lambda *args, **kwargs: np.ones((10, 10))),
+        map_frames=3, target_pose=np.array([3.0, 0.0, 0.0]), reverse_engaged=False,
+        reverse_enter_threshold=0.3, reverse_exit_threshold=0.45, arrived=False,
+        motion_history=deque(), recovery_until=0.0, recovery_turn=0.0, debug_level=0,
+        last_param=(0.5, 0.2), path_pub=SimpleNamespace(publish=published.append))
+    for name in ("update_velocity_estimate", "camera_to_robot_center", "update_arrival",
+                 "update_recovery", "publish_stop", "publish_selected_path", "trajectory_terms"):
+        setattr(node, name, partial(getattr(PlanningNode, name), node))
+    for name in ("update_occupancy_grid", "publish_3d_occupancy_cloud", "publish_3d_occupancy_cloud_with_esdf",
+                 "publish_height_map", "publish_2d_occupancy_grid", "publish_obstacle_mask", "publish_footprint"):
+        setattr(node, name, lambda *args, **kwargs: None)
+    node._front_obstacle_dist = lambda *args: 0.1
+    odom = Odometry()
+    q = matrix_to_quat(_FACING_X)
+    odom.pose.pose.orientation.x, odom.pose.pose.orientation.y, odom.pose.pose.orientation.z, odom.pose.pose.orientation.w = q
+    odom.header.stamp.sec = 10
+    depth = Image()
+    depth.header = odom.header
+    def collision_scores(trajectories, *args):
+        return [True] * len(trajectories), [0.0] * len(trajectories), [-1] * len(trajectories)
+    with patch.object(module, "score_trajectories_by_ESDF", collision_scores):
+        PlanningNode.sync_callback(node, depth, odom)
+    assert node.last_param == (0.0, 0.0)
+    assert len(published) == 1 and len(published[0].poses) >= 2
+    assert all(pose.pose == published[0].poses[0].pose for pose in published[0].poses)
+    T, _ = module.msg2np(odom)
+    node.motion_history = deque([(8.0, node.camera_to_robot_center(T)[:2])])
+    def two_safe_options(trajectories, *args):
+        collision = [True] * len(trajectories)
+        collision[7] = collision[22] = False  # stationary and slow straight motion
+        return collision, [0.0] * len(trajectories), [-1] * len(trajectories)
+    with patch.object(module, "score_trajectories_by_ESDF", two_safe_options):
+        PlanningNode.sync_callback(node, depth, odom)
+    assert node.last_param[0] > 0.0
+    assert len(published) == 2
 
-    terms = [heading_term(r) for r in (0.5, 1.0, 2.0, 4.0)]
-    assert terms[0] < terms[1] < terms[2], f"heading penalty not growing with range: {terms}"
-    assert abs(terms[2] - terms[3]) < 1e-9, f"heading penalty not saturated past the fade distance: {terms}"
-    assert abs(terms[2] - _HEADING_WEIGHT * np.pi / 2) < 1e-9, f"saturated penalty {terms[2]} != full weight"
+
+def test_near_goal_library_includes_small_forward_steps():
+    from planning_node import generate_trajectories
+    trajectories, params = generate_trajectories(np.zeros(3), matrix_to_quat(_FACING_X), 0.55 / 3.1)
+    slow = np.flatnonzero((params[:, 0] > 0) & (np.abs(params[:, 1]) < 1e-9))
+    assert np.min(trajectories[slow, -1, 0]) < 0.1
+
+
+def test_velocity_estimate_ignores_camera_motion_during_rotation():
+    from types import SimpleNamespace
+    from functools import partial
+    from scipy.spatial.transform import Rotation
+    previous = np.eye(4)
+    previous[:3, :3] = _FACING_X
+    previous[:3, 3] = previous[:3, :3] @ ROBOT_CONFIG.cam_offset_3d
+    current = np.eye(4)
+    current[:3, :3] = Rotation.from_euler("z", 0.5).as_matrix() @ _FACING_X
+    current[:3, 3] = current[:3, :3] @ ROBOT_CONFIG.cam_offset_3d
+    node = SimpleNamespace(last_T=previous, last_stamp=1.0, smoothed_velocity=0.0)
+    node.camera_to_robot_center = partial(PlanningNode.camera_to_robot_center, node)
+    PlanningNode.update_velocity_estimate(node, current, 2.0)
+    assert node.smoothed_velocity < 1e-9
+
 
 if __name__ == "__main__":
-    test_goal_heading_error()
-    test_goal_behind_curves_toward_target()
-    test_goal_ahead_still_drives_straight()
-    test_goal_abeam_turns_while_driving()
-    test_heading_fades_within_arrival_radius()
-    test_heading_fade_is_monotonic_in_distance()
-    test_run_raycasting_comparison()
+    for name, function in list(globals().items()):
+        if name.startswith("test_"):
+            function()
+    print("planning tests passed")
