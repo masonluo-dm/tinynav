@@ -18,6 +18,7 @@ RETINIFY_ONNX    := retinify_0_1_5_dynamic.onnx
 FOUNDATION_STEREO_ONNX := foundation_stereo_11-33-40_256x320_4.onnx
 SIGLIP_IMAGE_ONNX := siglip_vit_b_16_webli_image_fp16.onnx
 SIGLIP_TEXT_ONNX  := siglip_vit_b_16_webli_text_fp16.onnx
+YOLO26S_SEG_ONNX  := yolo26s_seg_dynamic.onnx
 
 
 DINO_ENGINE       := $(basename $(DINO_ONNX))_$(ARCH).plan
@@ -31,10 +32,11 @@ RETINIFY_ENGINE   := $(basename $(RETINIFY_ONNX))_$(ARCH).plan
 FOUNDATION_STEREO_ENGINE := $(basename $(FOUNDATION_STEREO_ONNX))_$(ARCH).plan
 SIGLIP_IMAGE_ENGINE := $(basename $(SIGLIP_IMAGE_ONNX))_$(ARCH).plan
 SIGLIP_TEXT_ENGINE  := $(basename $(SIGLIP_TEXT_ONNX))_$(ARCH).plan
+YOLO26S_SEG_ENGINE  := $(basename $(YOLO26S_SEG_ONNX))_$(ARCH).plan
 
 ENGINES := $(DINO_ENGINE) $(LIGHTGLUE_ENGINE) $(SUPERPOINT_ENGINE) $(RETINIFY_ENGINE) $(SIGLIP_IMAGE_ENGINE) $(SIGLIP_TEXT_ENGINE)
 
-.PHONY: help all dinov2 superpoint lightglue retinify foundation_stereo siglip clean
+.PHONY: help all dinov2 superpoint lightglue retinify foundation_stereo siglip yolo26s_seg clean
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -48,6 +50,7 @@ lightglue: $(LIGHTGLUE_ENGINE) ## Build LightGlue engine
 retinify: $(RETINIFY_ENGINE) ## Build Retinify engine
 foundation_stereo: $(FOUNDATION_STEREO_ENGINE) ## Build FoundationStereo engine
 siglip: $(SIGLIP_IMAGE_ENGINE) $(SIGLIP_TEXT_ENGINE) ## Build SigLIP image/text engines
+yolo26s_seg: $(YOLO26S_SEG_ENGINE) ## Build YOLO26s-seg instance segmentation engine
 
 $(DINO_ENGINE): $(DINO_ONNX)
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
@@ -91,6 +94,15 @@ $(SIGLIP_IMAGE_ENGINE): $(SIGLIP_IMAGE_ONNX)
 $(SIGLIP_TEXT_ENGINE): $(SIGLIP_TEXT_ONNX)
 	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
         $(if $(SIGLIP_TEXT_SHAPES),--shapes=$(SIGLIP_TEXT_SHAPES),) --fp16
+
+# YOLO26s-seg: grayscale uint8 [1,1,H,W] input, H/W padded to a multiple of 32 at runtime;
+# one profile covers Looper (640x544) and RealSense (480x848 -> 480x864).
+$(YOLO26S_SEG_ENGINE): $(YOLO26S_SEG_ONNX)
+	$(TRTEXEC) --onnx=$< --saveEngine=$@ \
+        --minShapes=images:1x1x480x544 \
+        --optShapes=images:1x1x640x544 \
+        --maxShapes=images:1x1x640x864 \
+        --fp16
 
 
 clean: ## Remove generated TensorRT plans for this architecture
