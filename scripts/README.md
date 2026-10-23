@@ -14,6 +14,7 @@ This document provides an overview of the key scripts in the `scripts/` director
 | `run_sensors_preview.sh`      | Starts the RealSense sensor driver and opens `rqt` after a short delay for live preview.     |
 | `run_rosbag_record.sh`        | Records the mapping rosbag topics into the XDG data directory.                               |
 | `run_map_record.sh`           | Launches RealSense in tmux, waits 3s, then calls the rosbag record helper.                   |
+| `run_object_detection.sh`     | Runs on the host: YOLO26-seg 2D detection + 3D boxes in the image, a Looper bag (or live camera) and RViz on the host. `MOUNT_PITCH=15 bash scripts/run_object_detection.sh <bag>` |
 
 TinyNav supports several key modes to fit different robotics workflows:
 

@@ -659,6 +659,36 @@ Visualization Manager:
         Reliability Policy: Reliable
         Value: /slam/global_cloud_path
       Value: true
+    - Class: rviz_common/Group
+      Displays:
+        - Class: rviz_default_plugins/MarkerArray
+          Enabled: true
+          Name: Boxes3D
+          Namespaces:
+            {}
+          Topic:
+            Depth: 5
+            Durability Policy: Volatile
+            History Policy: Keep Last
+            Reliability Policy: Reliable
+            Value: /object_detection/markers
+          Value: true
+        - Class: rviz_default_plugins/Image
+          Enabled: true
+          Max Value: 1
+          Median window: 5
+          Min Value: 0
+          Name: Detections2D
+          Normalize Range: true
+          Topic:
+            Depth: 1
+            Durability Policy: Volatile
+            History Policy: Keep Last
+            Reliability Policy: Best Effort
+            Value: /object_detection/visualization
+          Value: true
+      Enabled: true
+      Name: ObjectDetection
   Enabled: true
   Global Options:
     Background Color: 48; 48; 48
@@ -728,7 +758,7 @@ Visualization Manager:
 Window Geometry:
   Displays:
     collapsed: false
-  Height: 749
+  Height: 1080
   HeightMap:
     collapsed: false
   Hide Left Dock: false
@@ -746,7 +776,7 @@ Window Geometry:
     collapsed: false
   Views:
     collapsed: false
-  Width: 1272
+  Width: 1920
   X: 1280
   Y: 782
   color image:

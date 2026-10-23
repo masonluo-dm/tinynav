@@ -16,8 +16,9 @@ from rclpy.qos import (
 )
 from sensor_msgs.msg import CameraInfo, Image
 from tf2_msgs.msg import TFMessage
+from tf2_ros import TransformBroadcaster
 
-from tinynav.core.math_utils import np2msg, pose_msg2np
+from tinynav.core.math_utils import np2msg, np2tf, pose_msg2np
 
 
 class LooperBridgeNode(Node):
@@ -25,6 +26,7 @@ class LooperBridgeNode(Node):
         super().__init__("looper_bridge_node")
         self.args = args
         self.bridge = CvBridge()
+        self.tf_broadcaster = TransformBroadcaster(self)
 
         self.cached_camera_info = None
         self.last_keyframe_pose = None
@@ -163,8 +165,12 @@ class LooperBridgeNode(Node):
         return depth_out
 
     def publish_visual_odom(self, pose_msg: PoseStamped):
-        odom_msg = self.build_odom(pose_msg2np(pose_msg), pose_msg.header.stamp)
+        T_world_camera = pose_msg2np(pose_msg)
+        odom_msg = self.build_odom(T_world_camera, pose_msg.header.stamp)
         self.odom_visual_pub.publish(odom_msg)
+        # As perception_node: world -> camera at the image stamps, so anything in "camera" (depth, 3D boxes)
+        # can be shown in the world frame. Looper VIO's world is gravity-aligned, z up.
+        self.tf_broadcaster.sendTransform(np2tf(T_world_camera, pose_msg.header.stamp, "world", "camera"))
 
     def sync_callback(self, depth_msg: Image, pose_msg: PoseStamped, image_msg: Image):
         if self.cached_camera_info is None:
